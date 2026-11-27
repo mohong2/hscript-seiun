@@ -70,6 +70,7 @@ class CustomClassHandler implements IHScriptCustomConstructor implements IHScrip
 		interp.allowStaticVariables = ogInterp.allowStaticVariables;
 		interp.allowPublicVariables = ogInterp.allowPublicVariables;
 		interp.importEnabled = ogInterp.importEnabled;
+		interp.compiled = ogInterp.compiled;
 
 		// script-to-script inheritance: walk up the chain of script classes
 		// (`class C extends B extends A`). chain[0] is this class, the last entry
@@ -105,27 +106,39 @@ class CustomClassHandler implements IHScriptCustomConstructor implements IHScrip
 		// below. Real Haxe base classes still need their constructor args.
 		var _class:Dynamic = Type.createInstance(baseClass, (baseClass == TemplateClass) ? [] : args);
 
-		// capture the defining script's locals/variables so class methods can
-		// access the same globals (FlxG, PlayState.instance, ...) and closures
-		// NOTE: `LocalVar` (@:structInit) can't be referenced by name outside
-		// Interp.hx (Haxe limitation), so use an equivalent anonymous struct.
-		var capturedLocals:Map<String, {r:Dynamic, const:Bool}> = [];
-		for (k => e in ogInterp.locals)
-			if (e != null)
-				capturedLocals.set(k, {r: e.r, const: e.const});
+		// Capture the defining script's scope so class methods can access the same
+		// globals (FlxG, PlayState.instance, ...) and closures.
+		//
+		// Three things keep this off the slow path, because it runs once per
+		// instance created from a script class:
+		//  * members the Haxe base class already provides are skipped - a hash set
+		//    does the lookup instead of Array.contains() per key;
+		//  * variables/imports/publicVariables hold plain values, so a native
+		//    Map.copy() replaces the per-key Haxe loop (only skipped keys are
+		//    removed afterwards);
+		//  * locals need a per-instance box each, so copyVisibleLocals() writes them
+		//    straight into the instance map - no intermediate map, one pass over the
+		//    visible bindings (current frame plus captured environment).
+		var skip:Map<String, Bool> = null;
+		if (baseClass != null) {
+			var skipNames = Type.getInstanceFields(baseClass);
+			if (skipNames != null && skipNames.length > 0) {
+				skip = new Map();
+				for (f in skipNames)
+					skip.set(f, true);
+			}
+		}
 
-		var disallowCopy:Array<String> = baseClass != null ? Type.getInstanceFields(baseClass) : [];
-
-		for (key => value in capturedLocals)
-			if (!disallowCopy.contains(key))
-				interp.locals.set(key, {r: value.r, const: value.const});
-		for (key => value in ogInterp.variables)
-			if (!disallowCopy.contains(key))
-				interp.variables.set(key, value);
-		for (key => value in ogInterp.imports)
-			interp.imports.set(key, value);
-		for (key => value in ogInterp.publicVariables)
-			interp.publicVariables.set(key, value);
+		ogInterp.copyVisibleLocals(interp.locals, skip);
+		interp.variables = ogInterp.variables.copy();
+		interp.imports = ogInterp.imports.copy();
+		interp.publicVariables = ogInterp.publicVariables.copy();
+		if (skip != null)
+			for (k in skip.keys()) {
+				interp.variables.remove(k);
+				interp.imports.remove(k);
+				interp.publicVariables.remove(k);
+			}
 		// share by reference: `static var` / nested script classes are truly
 		// shared across every instance of this script's classes
 		interp.staticVariables = ogInterp.staticVariables;
@@ -204,7 +217,7 @@ class TemplateClass implements IHScriptCustomBehaviour {
 		// keep the depth-0 local in sync: method bodies read instance fields
 		// through `Interp.locals` first, so updating only `variables` would make
 		// `obj.field = x` invisible to later method calls.
-		var local:Dynamic = this.__interp.locals.get(name);
+		var local:Dynamic = this.__interp.getLocal(name);
 		if (local != null)
 			local.r = val;
 		if (this.__interp.variables.exists(name)) {
@@ -288,7 +301,7 @@ class ScriptSuper implements IHScriptCustomBehaviour {
 	}
 
 	public function hset(name:String, val:Dynamic):Dynamic {
-		var local:Dynamic = interp.locals.get(name);
+		var local:Dynamic = interp.getLocal(name);
 		if (local != null)
 			local.r = val;
 		interp.setVar(name, val);

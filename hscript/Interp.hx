@@ -31,7 +31,7 @@ import hscript.iris.utils.UsingEntry;
 import haxe.Constraints.IMap;
 import haxe.PosInfos;
 
-private enum Stop {
+enum Stop {
 	SBreak;
 	SContinue;
 	SReturn;
@@ -41,6 +41,13 @@ private enum Stop {
 class LocalVar {
 	public var r: Dynamic;
 	public var const: Bool;
+	/**
+	 * 0 = the box may also live in a global scope (variables / publicVariables /
+	 * staticVariables), so writes have to keep that copy in sync; 1 = a purely
+	 * function-local box (parameter, block var, loop or catch variable) that no
+	 * global map ever holds, so writeIdent can skip the sync lookups.
+	 */
+	public var scope: Int = 0;
 }
 
 @:structInit
@@ -49,12 +56,32 @@ class DeclaredVar {
 	public var old: LocalVar;
 }
 
+@:allow(hscript.Compiler)
 class Interp {
 	public var scriptObject(default, set):Dynamic;
 	public function set_scriptObject(v:Dynamic) {
 		var c:Class<Dynamic> = Type.getClass(v);
-		__instanceFields = (c == null) ? [] : Type.getInstanceFields(c);
+		__instanceFields = (c == null) ? [] : instanceFieldsOf(c);
 		return scriptObject = v;
+	}
+
+	/**
+	 * Type.getInstanceFields() reflection cache. Every script-class instance used
+	 * to re-query the field list of its class on assignment; the list is a
+	 * property of the class, so one lookup per class is enough.
+	 */
+	static var __fieldCache:Map<String, Array<String>> = new Map();
+
+	static function instanceFieldsOf(c:Class<Dynamic>):Array<String> {
+		var name = Type.getClassName(c);
+		if (name == null)
+			return Type.getInstanceFields(c);
+		var cached = __fieldCache.get(name);
+		if (cached != null)
+			return cached;
+		cached = Type.getInstanceFields(c);
+		__fieldCache.set(name, cached);
+		return cached;
 	}
 	public var errorHandler:Error->Void;
 	public var importFailedCallback:Array<String>->Bool;
@@ -77,6 +104,83 @@ class Interp {
 	public var locals: Hash<LocalVar>;
 	#end
 
+	/**
+	 * Captured environment of the frame that is currently executing, or null when
+	 * there is none.
+	 *
+	 * A script function must never see its *caller's* locals - only the bindings
+	 * that existed where the function value was created. The old code materialised
+	 * that view with a Map.copy() on every call, and on hxcpp a copy costs about
+	 * 100ns per entry: a function closing over four top-level variables paid ~400ns
+	 * before its body ran, which made the copy the most expensive part of a call.
+	 *
+	 * Where LINK_CAPTURES is on (native targets) a call allocates an empty frame for
+	 * its own parameters and points this at the creation-time snapshot instead; where
+	 * it is off (eval/js) the snapshot is still copied into the frame because a
+	 * dynamic map lookup there costs more than the copy. Either way `locals` holds
+	 * the current frame, so anything that resolves a name goes through getLocal(),
+	 * hasLocal() or copyLocals(). Reading the `locals` field directly still sees the
+	 * current frame only - use those helpers when you reimplement resolve().
+	 */
+	var frameParent: Map<String, LocalVar> = null;
+
+	/**
+	 * The `locals` entry visible for `id`: current frame first, then the captured
+	 * environment. Inlined on purpose - this is the first thing every identifier
+	 * read does, and on the eval target an extra method call here costs more than
+	 * the map lookup itself.
+	 */
+	public inline function getLocal(id: String): LocalVar {
+		if (id == null)
+			return null;
+		var l: LocalVar = locals.get(id);
+		// Compile-time constant: on the targets that copy captures into the frame this
+		// whole second half disappears, so the lookup is exactly the 1.5.0 one there.
+		if (!LINK_CAPTURES || l != null)
+			return l;
+		var p: Map<String, LocalVar> = frameParent;
+		return p == null ? null : p.get(id);
+	}
+
+	/** Whether `id` names a local in the current frame or in its captured env. */
+	public inline function hasLocal(id: String): Bool {
+		return getLocal(id) != null;
+	}
+
+	/**
+	 * Copies every visible local into `out` as a fresh box, skipping names in `skip`.
+	 * Used when a script class is instantiated: the instance needs its own boxes so a
+	 * field write on one object cannot be seen by another. Goes straight into the
+	 * target map instead of materialising an intermediate one.
+	 */
+	@:noCompletion public function copyVisibleLocals(out: Map<String, LocalVar>, ?skip: Map<String, Bool>): Void {
+		var p = frameParent;
+		if (p != null)
+			for (k => e in p)
+				if (e != null && (skip == null || !skip.exists(k)))
+					out.set(k, {r: e.r, const: e.const});
+		for (k => e in locals)
+			if (e != null && (skip == null || !skip.exists(k)))
+				out.set(k, {r: e.r, const: e.const});
+	}
+
+	/**
+	 * Every local visible here - the captured environment with the current frame
+	 * laid over it - as a new map. This is the view the interpreter used to keep in
+	 * `locals` itself, and the snapshot a new closure captures.
+	 */
+	public function copyLocals(): Map<String, LocalVar> {
+		var p = frameParent;
+		// No captured environment: the native Map.copy() is the whole answer, and it
+		// is what this used to be called for on every function literal.
+		if (p == null)
+			return duplicate(locals);
+		var out: Map<String, LocalVar> = duplicate(p);
+		for (k => v in locals)
+			out.set(k, v);
+		return out;
+	}
+
 	var depth: Int;
 	var inTry: Bool;
 	// Script call chain, kept in flat arrays: pushing a frame is three array
@@ -97,6 +201,106 @@ class Interp {
 	public var showPosOnLog: Bool = true;
 
 	public var importEnabled:Bool = true;
+
+	/**
+	 * Execute scripts through the compiled backend (hscript.Compiler) instead of
+	 * the tree-walking evaluator. On by default wherever positions are available
+	 * (-D hscriptPos, which the engine always sets); compile with
+	 * -D hscript_no_compiled to build the interpreter-only configuration.
+	 *
+	 * Both backends share every leaf operation, so a script sees identical
+	 * semantics either way - this only chooses how control flow is executed.
+	 */
+	public var compiled:Bool = #if (hscriptPos && !hscript_no_compiled) true #else false #end;
+
+	/**
+	 * Whether a call links the creation-time environment (frameParent) instead of copying
+	 * it into the new frame. Both produce exactly the same visible names - this only picks
+	 * which is cheaper on the target being built.
+	 *
+	 * On cpp an extra hash lookup costs ~7ns and a Map.copy() ~100ns per entry, so linking
+	 * wins and the copy per call disappears (measured -9% on the seven-corpus total).
+	 * On eval a *dynamic* map lookup costs more than the copy it saves, so the copy is kept
+	 * there and that target lands within a few percent.
+	 *
+	 * Force either strategy with -D hscript_link_captures / -D hscript_copy_captures.
+	 */
+	public static inline var LINK_CAPTURES:Bool = #if hscript_link_captures true
+		#elseif hscript_copy_captures false
+		#elseif (cpp || cs || java || neko || hl) true
+		#else false #end;
+
+	/**
+	 * Maximum number of nested script calls, or 0 for unlimited.
+	 *
+	 * Without a limit, runaway recursion does not raise a script error - it
+	 * overflows the native stack, and that kills the host process with no message
+	 * at all (STATUS_STACK_OVERFLOW on Windows, a bare SIGSEGV elsewhere).
+	 * Which depth actually overflows depends on the target and on how much native
+	 * stack one script call costs, so the default is a third of the smallest
+	 * measured ceiling for the target and backend being built:
+	 *
+	 *   native (cpp/cs/java/neko/hl) + compiled      256   (ceiling ~870)
+	 *   eval/js + compiled                            64   (ceiling ~150)
+	 *   interpreter-only build, any target             32   (ceiling ~55 on cpp)
+	 *
+	 * A buggy script then gets an ordinary catchable error with a position and a
+	 * script call trace instead of taking the process down. Raise the value if your
+	 * scripts recurse deeper and the host thread has a bigger stack; set it to 0 to
+	 * get the old unlimited behaviour back.
+	 */
+	public var maxCallDepth: Int = #if (hscriptPos && !hscript_no_compiled)
+		#if (cpp || cs || java || neko || hl) 256 #else 64 #end
+	#else
+		32
+	#end;
+
+	/**
+	 * Loop-iteration budget, or 0 (the default) for unlimited.
+	 *
+	 * A "while (true) {}" in a mod freezes the game with no diagnostic at all: the
+	 * event loop never gets the thread back. Arm this once per frame or per
+	 * callback with resetIterations() and a runaway loop turns into a normal script
+	 * error at the loop's own line, after which the host decides what to do.
+	 */
+	public var maxIterations: Int = 0;
+	/**
+	 * Iterations left in the current budget; negative means "no budget armed".
+	 * The sentinel has to be negative rather than 0: with 0 both meaning "unarmed"
+	 * and "nothing left", the compiled loop guard (iterationsLeft >= 0) would stop
+	 * checking one iteration early and silently disarm itself instead of raising.
+	 */
+	var iterationsLeft: Int = -1;
+	var iterationsBudget: Int = 0;
+
+	/**
+	 * (Re)arms the loop budget - maxIterations when 'budget' is omitted. Call it
+	 * from the same place you call your scripts (once per frame, per callback, per
+	 * script execution, ...); it is a plain field write.
+	 */
+	public function resetIterations(?budget: Int): Void {
+		var b = (budget == null) ? maxIterations : budget;
+		iterationsBudget = b;
+		iterationsLeft = b > 0 ? b : -1;
+	}
+
+	/**
+	 * Spends one iteration of the budget and raises a script error when it is gone.
+	 * Loops sample 'iterationsLeft >= 0' once on entry, so an unarmed budget costs
+	 * nothing per iteration beyond one predictable branch.
+	 */
+	function tickIterations(e: Expr): Void {
+		if (--iterationsLeft >= 0)
+			return;
+		iterationsLeft = -1; // stay disarmed: a caught error must not re-arm it
+		#if hscriptPos
+		curExpr = e;
+		#end
+		error(ECustom("Script iteration budget exhausted (" + iterationsBudget
+			+ " loop iterations without the script returning) - this is almost always an infinite loop. "
+			+ "See Interp.maxIterations / Interp.resetIterations()."));
+	}
+
 	public var allowStaticVariables:Bool = false;
 	public var allowPublicVariables:Bool = false;
 
@@ -315,6 +519,10 @@ class Interp {
 		} else {
 			if (l.const != true) {
 				l.r = v;
+				// A parameter or block-local is never published in a global map,
+				// so the three existence checks below are pure overhead for it.
+				if (l.scope == 1)
+					return;
 				// keep depth-0 map entries in sync so object field reads
 				// (obj.field) see the latest value
 				if (variables.exists(id)) variables.set(id, v);
@@ -338,7 +546,7 @@ class Interp {
 		var v = expr(e2);
 		switch (Tools.expr(e1)) {
 			case EIdent(id):
-				writeIdent(id, locals.get(id), v);
+				writeIdent(id, getLocal(id), v);
 			case EField(e, f, s):
 				var e = expr(e);
 				if (e == null)
@@ -384,7 +592,7 @@ class Interp {
 		var v;
 		switch (Tools.expr(e1)) {
 			case EIdent(id):
-				var l = locals.get(id);
+				var l = getLocal(id);
 				v = applyAssignOp(op, (l == null) ? resolve(id) : l.r, expr(e2));
 				writeIdent(id, l, v);
 			case EField(e, f, s):
@@ -419,7 +627,7 @@ class Interp {
 		#end
 		switch (e) {
 			case EIdent(id):
-				var l = locals.get(id);
+				var l = getLocal(id);
 				var v: Dynamic = (l == null) ? resolve(id) : l.r;
 				var stored: Dynamic;
 				if (prefix) {
@@ -484,7 +692,7 @@ class Interp {
 	public function exprReturn(e): Dynamic {
 		try {
 			try {
-				return expr(e);
+				return evalExpr(e);
 			} catch (e:Stop) {
 				switch (e) {
 					case SBreak:
@@ -595,7 +803,7 @@ class Interp {
 			case EIdent("_"):
 				return true;
 			case EIdent(id):
-				declared.push({n: id, old: locals.get(id)});
+				declared.push({n: id, old: getLocal(id)});
 				locals.set(id, {r: value, const: false});
 				return true;
 			case EArrayDecl(items):
@@ -646,7 +854,7 @@ class Interp {
 			case EIdent("_"):
 				return true;
 			case EIdent(id):
-				declared.push({n: id, old: locals.get(id)});
+				declared.push({n: id, old: getLocal(id)});
 				locals.set(id, {r: value, const: false});
 				return true;
 			case ECall(callee, args):
@@ -731,7 +939,7 @@ class Interp {
 				best = k;
 			}
 		}
-		for (k in locals.keys()) {
+		for (k in (frameParent == null ? locals : copyLocals()).keys()) {
 			if (k == null || k == id || (k.length - id.length > max) || (id.length - k.length > max))
 				continue;
 			var d = editDistance(id, k);
@@ -764,7 +972,7 @@ class Interp {
 			return null;
 
 		// single lookup on the hot path: a local is always a non-null struct
-		var l = locals.get(id);
+		var l = getLocal(id);
 		if (l != null)
 			return l.r;
 
@@ -841,6 +1049,33 @@ class Interp {
 		return c;
 	}
 
+	/**
+	 * Evaluates e through the compiled backend when it is enabled. Compiled
+	 * forms are memoised on the AST node, so the compile cost is paid once per
+	 * parsed script rather than per execution.
+	 */
+	public inline function evalExpr(e: Expr): Dynamic {
+		#if hscriptPos
+		if (compiled)
+			return Compiler.compile(e)(this);
+		#end
+		return expr(e);
+	}
+
+	/** Compiled-code signalling: same protocol as EReturn/EBreak/EContinue. */
+	@:noCompletion public inline function signalReturn(v: Dynamic): Dynamic {
+		returnValue = v;
+		throw SReturn;
+	}
+
+	@:noCompletion public inline function signalBreak(): Dynamic {
+		throw SBreak;
+	}
+
+	@:noCompletion public inline function signalContinue(): Dynamic {
+		throw SContinue;
+	}
+
 	public function expr(e: Expr): Dynamic {
 		#if hscriptPos
 		curExpr = e;
@@ -866,10 +1101,11 @@ class Interp {
 						staticVariables.set(n, (v == null) ? null : expr(v));
 					return null;
 				}
-				declared.push({n: n, old: locals.get(n)});
-				locals.set(n, {r: (v == null) ? null : expr(v), const: isConst});
+				declared.push({n: n, old: getLocal(n)});
+				var box:LocalVar = {r: (v == null) ? null : expr(v), const: isConst, scope: depth == 0 ? 0 : 1};
+				locals.set(n, box);
 				if (depth == 0) {
-					(isPublic ? publicVariables : variables).set(n, locals.get(n).r);
+					(isPublic ? publicVariables : variables).set(n, box.r);
 				}
 				return null;
 			case EParent(e):
@@ -948,13 +1184,13 @@ class Interp {
 			case EIf(econd, e1, e2):
 				return if (expr(econd) == true) expr(e1) else if (e2 == null) null else expr(e2);
 			case EWhile(econd, e):
-				whileLoop(econd, e);
+				whileLoop(curExpr, econd, e);
 				return null;
 			case EDoWhile(econd, e):
-				doWhileLoop(econd, e);
+				doWhileLoop(curExpr, econd, e);
 				return null;
 			case EFor(v, it, e, ithv):
-				forLoop(v, it, e, ithv);
+				forLoop(curExpr, v, it, e, ithv);
 				return null;
 			case EBreak:
 				throw SBreak;
@@ -1010,112 +1246,7 @@ class Interp {
 				return null; // yeah. -Crow
 
 			case EFunction(params, fexpr, name, _, isPublic, isStatic, isOverride):
-				var capturedLocals = duplicate(locals);
-				var me = this;
-				#if hscriptPos
-				var frameOrigin = curExpr.origin;
-				var frameLine = curExpr.line;
-				#end
-				var frameName = (name == null) ? "<anonymous>" : name;
-				var hasOpt = false, minParams = 0;
-				var hasRest = false;
-				for (p in params)
-					if (p.rest)
-						hasRest = true;
-					else if (p.opt || p.value != null)
-						hasOpt = true;
-					else
-						minParams++;
-				var f = function(args: Array<Dynamic>) {
-					if (!hasRest && ((args == null) ? 0 : args.length) != params.length) {
-						if (args.length < minParams) {
-							var str = "Invalid number of parameters. Got " + args.length + ", required " + minParams;
-							if (name != null)
-								str += " for function '" + name + "'";
-							error(ECustom(str));
-						}
-						// make sure mandatory args are forced
-						var args2 = [];
-						var extraParams = args.length - minParams;
-						var pos = 0;
-						for (p in params)
-							if (p.opt || p.value != null) {
-								if (extraParams > 0) {
-									args2.push(args[pos++]);
-									extraParams--;
-								} else {
-									// apply the parsed default value
-									var defVal:Dynamic = null;
-									if (p.value != null)
-										defVal = expr(p.value);
-									args2.push(defVal);
-								}
-							} else
-								args2.push(args[pos++]);
-						args = args2;
-					}
-					var old = me.locals, depth = me.depth;
-					me.depth++;
-					me.locals = me.duplicate(capturedLocals);
-					var restIndex = -1;
-					for (i in 0...params.length)
-						if (params[i].rest)
-							restIndex = i;
-					if (restIndex >= 0) {
-						// `function f(a, ...rest)` — pack the remaining args
-						var restArgs = [];
-						for (i in restIndex...args.length)
-							restArgs.push(args[i]);
-						for (i in 0...params.length)
-							me.locals.set(params[i].name, {r: i == restIndex ? restArgs : args[i], const: false});
-					} else {
-						for (i in 0...params.length)
-							me.locals.set(params[i].name, {r: args[i], const: false});
-					}
-					var r = null;
-					var oldDecl = declared.length;
-					#if hscriptPos
-					me.pushFrame(frameName, frameLine, frameOrigin);
-					#end
-					if (inTry)
-						try {
-							r = me.exprReturn(fexpr);
-						} catch (e:Dynamic) {
-							#if hscriptPos
-							me.popFrame();
-							#end
-							me.locals = old;
-							me.depth = depth;
-							#if neko
-							neko.Lib.rethrow(e);
-							#else
-							throw e;
-							#end
-						}
-					else
-						r = me.exprReturn(fexpr);
-					#if hscriptPos
-					me.popFrame();
-					#end
-					restore(oldDecl);
-					me.locals = old;
-					me.depth = depth;
-					return r;
-				};
-				var f = Reflect.makeVarArgs(f);
-				if (name != null) {
-					if (depth == 0) {
-						// global function
-						((isStatic && allowStaticVariables) ? staticVariables : ((isPublic && allowPublicVariables) ? publicVariables : variables)).set(name, f);
-					} else {
-						// function-in-function is a local function
-						declared.push({n: name, old: locals.get(name)});
-						var ref: LocalVar = {r: f, const: false};
-						locals.set(name, ref);
-						capturedLocals.set(name, ref); // allow self-recursion
-					}
-				}
-				return f;
+				return makeFunction(params, fexpr, name, isPublic, isStatic, isOverride);
 			case EArrayDecl(arr):
 				if (arr.length > 0 && Tools.expr(arr[0]).match(EBinop("=>", _))) {
 					var isAllString: Bool = true;
@@ -1207,8 +1338,8 @@ class Interp {
 					inTry = oldTry;
 					traceDepth = oldTrace;
 					// declare 'v'
-					declared.push({n: n, old: locals.get(n)});
-					locals.set(n, {r: err, const: false});
+					declared.push({n: n, old: getLocal(n)});
+					locals.set(n, {r: err, const: false, scope: 1});
 					var v: Dynamic = expr(ecatch);
 					restore(old);
 					return v;
@@ -1250,7 +1381,7 @@ class Interp {
 						} else switch (ve) {
 							case EIdent(id):
 								// `case x:` binds x to the switched value
-								declared.push({n: id, old: locals.get(id)});
+								declared.push({n: id, old: getLocal(id)});
 								locals.set(id, {r: val, const: false});
 								valueMatched = true;
 							case ECall(callee, cargs) if (isEnumLike(val)):
@@ -1321,6 +1452,7 @@ class Interp {
 					sInterp.allowStaticVariables = allowStaticVariables;
 					sInterp.allowPublicVariables = allowPublicVariables;
 					sInterp.importEnabled = importEnabled;
+					sInterp.compiled = compiled;
 					sInterp.staticVariables = staticVariables;
 					sInterp.customClasses = customClasses;
 					sInterp.variables = variables;
@@ -1409,6 +1541,150 @@ class Interp {
 	}
 
 	/**
+	 * Creates the callable for a script function literal. Shared by the
+	 * interpreter and the compiled backend, so argument handling, default
+	 * values, rest arguments, capture, depth and the script call stack all
+	 * exist in exactly one place.
+	 */
+	function makeFunction(params: Array<Argument>, fexpr: Expr, name: String, isPublic: Bool, isStatic: Bool, isOverride: Bool): Dynamic {
+		// Creation-time environment. On targets that link it (LINK_CAPTURES), calls no
+		// longer copy it: they install an empty parameter frame and point at this
+		// snapshot. Elsewhere this is exactly the 1.5.0 snapshot.
+		var capturedLocals = LINK_CAPTURES ? copyLocals() : duplicate(locals);
+		var capturedEmpty = false; // settled after the self-reference below
+
+		var me = this;
+		#if hscriptPos
+		var frameOrigin = curExpr.origin;
+		var frameLine = curExpr.line;
+		#end
+		var frameName = (name == null) ? "<anonymous>" : name;
+		var hasOpt = false, minParams = 0;
+		var hasRest = false;
+		for (p in params)
+			if (p.rest)
+				hasRest = true;
+			else if (p.opt || p.value != null)
+				hasOpt = true;
+			else
+				minParams++;
+		var f = function(args: Array<Dynamic>) {
+			if (!hasRest && ((args == null) ? 0 : args.length) != params.length) {
+				if (args.length < minParams) {
+					var str = "Invalid number of parameters. Got " + args.length + ", required " + minParams;
+					if (name != null)
+						str += " for function '" + name + "'";
+					error(ECustom(str));
+				}
+				// make sure mandatory args are forced
+				var args2 = [];
+				var extraParams = args.length - minParams;
+				var pos = 0;
+				for (p in params)
+					if (p.opt || p.value != null) {
+						if (extraParams > 0) {
+							args2.push(args[pos++]);
+							extraParams--;
+						} else {
+							// apply the parsed default value
+							var defVal:Dynamic = null;
+							if (p.value != null)
+								defVal = expr(p.value);
+							args2.push(defVal);
+						}
+					} else
+						args2.push(args[pos++]);
+				args = args2;
+			}
+			var old = me.locals, depth = me.depth;
+			var oldParent = LINK_CAPTURES ? me.frameParent : null;
+			var maxDepth = me.maxCallDepth;
+			if (maxDepth != 0 && depth >= maxDepth) {
+				me.error(ECustom("Script call depth exceeded " + maxDepth + " nested script calls"
+					+ (name == null ? "" : " in '" + name + "'")
+					+ " - this would have overflowed the native stack. See Interp.maxCallDepth."));
+				return null;
+			}
+			me.depth++;
+			// Empty frame for the parameters. With LINK_CAPTURES the captured bindings
+			// stay in the parent snapshot (exactly the map duplicate() used to build);
+			// otherwise they are merged into the frame up front, which is what the
+			// targets with an expensive dynamic map lookup prefer.
+			if (LINK_CAPTURES) {
+				// Empty frame for the parameters; captured bindings stay in the parent
+				// snapshot, which is exactly the map duplicate() used to build.
+				me.locals = new Map();
+				me.frameParent = capturedEmpty ? null : capturedLocals;
+			} else
+				me.locals = me.duplicate(capturedLocals);
+			var restIndex = -1;
+			for (i in 0...params.length)
+				if (params[i].rest)
+					restIndex = i;
+			if (restIndex >= 0) {
+				// `function f(a, ...rest)` — pack the remaining args
+				var restArgs = [];
+				for (i in restIndex...args.length)
+					restArgs.push(args[i]);
+				for (i in 0...params.length)
+					me.locals.set(params[i].name, {r: i == restIndex ? restArgs : args[i], const: false, scope: 1});
+			} else {
+				for (i in 0...params.length)
+					me.locals.set(params[i].name, {r: args[i], const: false, scope: 1});
+			}
+			var r = null;
+			var oldDecl = declared.length;
+			#if hscriptPos
+			me.pushFrame(frameName, frameLine, frameOrigin);
+			#end
+			if (inTry)
+				try {
+					r = me.exprReturn(fexpr);
+				} catch (e:Dynamic) {
+					#if hscriptPos
+					me.popFrame();
+					#end
+					me.locals = old;
+					if (LINK_CAPTURES)
+						me.frameParent = oldParent;
+					me.depth = depth;
+					#if neko
+					neko.Lib.rethrow(e);
+					#else
+					throw e;
+					#end
+				}
+			else
+				r = me.exprReturn(fexpr);
+			#if hscriptPos
+			me.popFrame();
+			#end
+			restore(oldDecl);
+			me.locals = old;
+			if (LINK_CAPTURES)
+				me.frameParent = oldParent;
+			me.depth = depth;
+			return r;
+		};
+		var f = Reflect.makeVarArgs(f);
+		if (name != null) {
+			if (depth == 0) {
+				// global function
+				((isStatic && allowStaticVariables) ? staticVariables : ((isPublic && allowPublicVariables) ? publicVariables : variables)).set(name, f);
+			} else {
+				// function-in-function is a local function
+				declared.push({n: name, old: getLocal(name)});
+				var ref: LocalVar = {r: f, const: false};
+				locals.set(name, ref);
+				capturedLocals.set(name, ref); // allow self-recursion
+			}
+		}
+		if (LINK_CAPTURES)
+			capturedEmpty = !capturedLocals.keys().hasNext();
+		return f;
+	}
+
+	/**
 	 * True when evaluating `e` may throw one of the control-flow signals a loop
 	 * has to intercept (`break` / `continue` / `return`). Function, class and
 	 * enum literals are their own execution unit, so a `return` inside one of
@@ -1485,10 +1761,13 @@ class Interp {
 		return r;
 	}
 
-	function doWhileLoop(econd, e) {
+	function doWhileLoop(loop: Expr, econd, e) {
 		var old = declared.length;
+		var tick = iterationsLeft >= 0;
 		if (loopSignals(e)) {
 			do {
+				if (tick)
+					tickIterations(loop);
 				try {
 					expr(e);
 				} catch (err:Stop) {
@@ -1505,16 +1784,21 @@ class Interp {
 			// Nothing in the body can throw a Stop signal, so catching one per
 			// iteration is pure overhead (a setjmp per iteration on hxcpp).
 			do {
+				if (tick)
+					tickIterations(loop);
 				expr(e);
 			} while (expr(econd) == true);
 		}
 		restore(old);
 	}
 
-	function whileLoop(econd, e) {
+	function whileLoop(loop: Expr, econd, e) {
 		var old = declared.length;
+		var tick = iterationsLeft >= 0;
 		if (loopSignals(e)) {
 			while (expr(econd) == true) {
+				if (tick)
+					tickIterations(loop);
 				try {
 					expr(e);
 				} catch (err:Stop) {
@@ -1528,8 +1812,11 @@ class Interp {
 				}
 			}
 		} else {
-			while (expr(econd) == true)
+			while (expr(econd) == true) {
+				if (tick)
+					tickIterations(loop);
 				expr(e);
+			}
 		}
 		restore(old);
 	}
@@ -1555,21 +1842,24 @@ class Interp {
 		return v;
 	}
 
-	function forLoop(n, it, e, ?ithv:String) {
+	function forLoop(loop: Expr, n, it, e, ?ithv:String) {
 		var isKeyValue = ithv != null;
+		var tick = iterationsLeft >= 0;
 		var old = declared.length;
-		declared.push({n: n, old: locals.get(n)});
+		declared.push({n: n, old: getLocal(n)});
 		if (isKeyValue)
-			declared.push({n: ithv, old: locals.get(ithv)});
+			declared.push({n: ithv, old: getLocal(ithv)});
 		var it = makeIterator(expr(it), isKeyValue);
 		var _itHasNext = it.hasNext;
 		var _itNext = it.next;
 		if (loopSignals(e)) {
 			while (_itHasNext()) {
+				if (tick)
+					tickIterations(loop);
 				var next = _itNext();
 				if (isKeyValue)
-					locals.set(ithv, {r: next.key, const: false});
-				locals.set(n, {r: isKeyValue ? next.value : next, const: false});
+					locals.set(ithv, {r: next.key, const: false, scope: 1});
+				locals.set(n, {r: isKeyValue ? next.value : next, const: false, scope: 1});
 				try {
 					expr(e);
 				} catch (err:Stop) {
@@ -1584,10 +1874,12 @@ class Interp {
 			}
 		} else {
 			while (_itHasNext()) {
+				if (tick)
+					tickIterations(loop);
 				var next = _itNext();
 				if (isKeyValue)
-					locals.set(ithv, {r: next.key, const: false});
-				locals.set(n, {r: isKeyValue ? next.value : next, const: false});
+					locals.set(ithv, {r: next.key, const: false, scope: 1});
+				locals.set(n, {r: isKeyValue ? next.value : next, const: false, scope: 1});
 				expr(e);
 			}
 		}
@@ -1610,16 +1902,25 @@ class Interp {
 		if (o == null)
 			error(EInvalidAccess(f));
 
-		// script-class instances (hscript-plus style dynamic inheritance)
-		if (DynamicClass.isDynamicObject(o)) {
-			var v:Dynamic = DynamicClass.getField(o, f);
-			return v == null ? Reflect.field(o, f) : v;
+		var t = Type.typeof(o);
+
+		// Fast path: a plain anonymous data object - the shape of every script
+		// record ({x: 1}, {speed: 1.5}, a JSON blob, ...). Anonymous objects have
+		// no class, so they cannot have accessors, cannot be registered in
+		// getRedirects (which is keyed by class name) and cannot implement
+		// IHScriptCustomBehaviour. The one anon-shaped value that does need
+		// routing is a script-class instance, which always carries __sname__.
+		if (t == TObject) {
+			if (!Reflect.hasField(o, "__sname__"))
+				return Reflect.field(o, f);
+			var dv:Dynamic = DynamicClass.getField(o, f);
+			return dv == null ? Reflect.field(o, f) : dv;
 		}
 
 		return {
 			var redirect:Dynamic->String->Dynamic = null;
 			var cls = Type.getClass(o);
-			var cl:Null<String> = switch (Type.typeof(o)) {
+			var cl:Null<String> = switch (t) {
 				case TNull: "Null";
 				case TInt: "Int";
 				case TFloat: "Float";
@@ -1659,12 +1960,21 @@ class Interp {
 		if (o == null)
 			error(EInvalidAccess(f));
 
-		if (DynamicClass.isDynamicObject(o))
+		var t = Type.typeof(o);
+
+		// see get(): plain anonymous data objects take neither redirects,
+		// accessors nor custom behaviours
+		if (t == TObject) {
+			if (!Reflect.hasField(o, "__sname__")) {
+				Reflect.setField(o, f, v);
+				return v;
+			}
 			return DynamicClass.setField(o, f, v);
+		}
 
 		var redirect:Dynamic->String->Dynamic->Dynamic = null;
 		var cls = Type.getClass(o);
-		var cl:Null<String> = switch (Type.typeof(o)) {
+		var cl:Null<String> = switch (t) {
 			case TNull: "Null";
 			case TInt: "Int";
 			case TFloat: "Float";

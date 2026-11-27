@@ -46,6 +46,13 @@ Packages start at `hscript`: the merged runtime lives in `hscript.*`
 
 ### Merge extras
 
+- **Compiled backend** (`hscript.Compiler`): the AST is lowered to closures for execution, on by
+  default, with a per-instance `Interp.compiled` switch and an interpreter-only build define
+- **Runtime guards**: `Interp.maxCallDepth` turns runaway recursion into a catchable script error
+  instead of a native stack overflow, and `Interp.maxIterations` + `resetIterations()` stop a
+  runaway loop at its own line instead of freezing the game
+- **Linked call frames**: a call no longer copies the captured environment (`getLocal`/`copyLocals`
+  expose the full name view)
 - Key-value for loops: `for (k => v in map)`
 - Script-class static variables are truly shared across instances
 - Class-field assignment syncs locals and the variable table, so `obj.field`
@@ -111,29 +118,122 @@ Runtime errors carry the script call chain and, for typos, a suggestion:
 - Parser errors say what was expected: `Unexpected token: "{", expected ")"`.
 - Unknown variables are matched against the in-scope names with a bounded Levenshtein search.
 
+## Compiled backend
+
+Scripts are executed by `hscript.Compiler` by default: the AST is lowered into a tree of
+purpose-built closures instead of being walked by one 450-line `switch` per node. Compilation
+only rearranges control flow - every value-producing operation still goes through the same
+`Interp` helpers - so scripts behave identically. Anything the compiler does not lower
+(`import`, `using`, class/enum declarations, map literals, spreads, pattern `switch`) falls back
+to the interpreter for that subtree.
+
+```haxe
+interp.compiled = true;   // default when -D hscriptPos is set (the engine always sets it)
+interp.compiled = false;  // tree-walking interpreter
+```
+
+`-D hscript_no_compiled` builds the interpreter-only configuration; CI runs the full suite both
+ways. `test/TestCompiled.hx` executes every case through both backends on the same AST and
+compares values, globals and error text. A host that rewrites an AST in place after executing it
+should call `hscript.Compiler.invalidate(root)`; `hscript.Bytes` and `hscript.Printer` are
+unaffected (the compiled form lives in a runtime-cache field on `Expr`, not in `ExprDef`).
+
+## Runtime guards
+
+Two script bugs used to be fatal at the process level. Both now arrive as ordinary script errors
+through `errorHandler`, with a position and the script call trace.
+
+```haxe
+var interp = new hscript.Interp();
+
+// 1. runaway recursion. Nested script calls used to overflow the native stack with no
+//    message at all (~870 frames on cpp with the compiled backend, ~55 with the
+//    tree-walker). This turns it into a catchable error instead.
+interp.maxCallDepth = 256;        // default: 256 native / 64 eval-js / 32 interpreter-only build
+                                  // 0 = unlimited
+
+// 2. runaway loops. `while (true) {}` in a mod freezes the frame loop forever.
+interp.maxIterations = 2_000_000; // 0 (default) = no budget
+interp.resetIterations();         // arm once per execute(), or resetIterations(n) per frame
+interp.execute(ast);
+```
+
+- Every loop form ticks in both backends (`while`, `do..while`, `for (x in y)`,
+  `for (k => v in m)`); a budget of N allows exactly N iterations. Loops sample the budget once
+  on entry, so an unarmed budget costs nothing per iteration but a predictable branch.
+- Both guards are catchable inside the script. An exhausted budget stays disarmed, so catching
+  it does not let the loop resume.
+- This release also changed what `Interp.locals` means: it holds the current call frame only. Use
+  `interp.getLocal(name)` / `hasLocal(name)` / `copyLocals()` if you reimplement `resolve`
+  or read locals from a host callback.
+- Measured ceilings, the choice of defaults and the raw numbers are in
+  [docs/COMPAT.md](docs/COMPAT.md#recursion-ceilings).
+
 ## Performance
 
-1.4.0 removes the remaining per-evaluation indirections from the interpreter loop. The host used
-here drifts by up to 25% between runs, so numbers are only meaningful when two trees are measured
-interleaved (a pristine `git archive HEAD` checkout vs this tree, alternating, same machine). One
-such pair (eval, `-D hscriptPos`, two runs each) measured **-8.9% execute** and -1.9% parse on the
-four-corpus total; a second pair taken back to back measured +6%, which is the same drift in the
-other direction. Treat 1.4.0 as performance-neutral-to-slightly-faster on this host and judge it by
-the work it removes:
+Two steps of this release are measured separately, because they target different costs.
 
-- binary operators: no `Map` lookup and no indirect closure call per evaluation (first-character
-  dispatch);
-- loop bodies that cannot `break`/`continue`/`return`: no per-iteration `try`/`catch` (memorised
-  scan that stops at nested function literals);
-- variable reads: one hash lookup instead of `exists()` + `get()`, for all five scopes;
-- `++`/`--`: no closure allocation per evaluation (write-back is shared with `=`);
-- script calls: one stack frame as three array writes, no allocation, and the trace is only
-  materialised when an error is built.
+### The compiled backend (eval target)
 
-On hxcpp (the engine target) the same corpus is neutral to faster; the call-heavy micro-corpus
-measured +0.3%, so stack traces are effectively free there.
+1.5.0 is a **-30% execution-time** release on the four-corpus total (-36% across the seven
+corpora that include the micro-benchmarks), with parse unchanged. Measured interleaved against a
+pristine `git archive HEAD` 1.4.0 checkout, eval target, `-D hscriptPos`, medians of two runs
+each; per-corpus detail and the method are in [bench/README.md](bench/README.md):
 
-1.3.0 was the profiled rewrite that produced the large step: Measured with the
+| script | 1.4.0 | 1.5.0 | change |
+| --- | --- | --- | --- |
+| gameplay | 1.12 ms | 0.86 ms | **-23%** |
+| classheavy | 10.18 ms | 9.01 ms | **-12%** |
+| expression | 21.38 ms | 12.81 ms | **-40%** |
+| shapes | 2.10 ms | 1.73 ms | **-17%** |
+| **four-corpus TOTAL** | **34.78 ms** | **24.42 ms** | **-30%** |
+
+(The same tree built with `-D hscript_no_compiled` measures 104.79 ms on the seven-corpus total,
+i.e. 4% faster than 1.4.0 - almost all of the gain is the compiled backend.)
+
+### Linked call frames (cpp target)
+
+The remaining cost of a call was `locals = duplicate(capturedLocals)` - a `Map.copy()` of the
+environment captured where the closure was created, ~100 ns per entry on hxcpp. It is now linked
+instead of copied, so a frame only holds its own parameters. On the **cpp** target (what the engine
+ships), alternating the release with and without the linked frame on one machine, medians of four
+runs, exec only:
+
+| script | compiled backend only | + linked frames | change |
+| --- | --- | --- | --- |
+| gameplay | 0.241 ms | 0.225 ms | **-6.8%** |
+| classheavy | 2.311 ms | 2.111 ms | **-8.7%** |
+| expression | 4.882 ms | 4.700 ms | **-3.7%** |
+| shapes | 1.087 ms | 0.693 ms | **-36.3%** |
+| `bench/micro/call.hx` | 14.200 ms | 12.375 ms | **-12.9%** |
+| `bench/micro/loop.hx` | 1.463 ms | 1.578 ms | +7.9% (noise: -1% in two other sessions) |
+| `bench/micro/field.hx` | 1.400 ms | 1.414 ms | +1.0% (noise) |
+| **four-corpus TOTAL** | **8.52 ms** | **7.73 ms** | **-9.3%** |
+| **seven-corpus TOTAL** | **25.58 ms** | **23.10 ms** | **-9.7%** |
+
+`shapes` is the extreme case: it is the corpus with the most function literals, i.e. the most
+calls, which is exactly what the linked frame makes cheaper.
+
+On the **eval** target the same change is within ~3% either way (three of seven corpora at or below
+zero): an eval-side dynamic map lookup costs more than the `Map.copy()` it replaces, so
+`Interp.LINK_CAPTURES` keeps the copy strategy there and only the two guards are left, which cost
+one branch per loop iteration and two field reads per call. Force either strategy with
+`-D hscript_link_captures` / `-D hscript_copy_captures`; the test-suite runs green on both.
+
+Where it comes from:
+
+- **node dispatch**: a script no longer pays a call into the 450-line evaluator per AST node
+  (`interp.expr(EConst(1))` alone measured 180 ns on eval) - one small closure call instead;
+- **field access** on anonymous objects skips the class/redirect/accessor lookup;
+- **local writes** to parameters and block locals skip three global-scope lookups
+  (`LocalVar.scope`);
+- **script-class instantiation** copies scopes with `Map.copy()`, filters base-class members
+  through a hash set and caches `Type.getInstanceFields` per class (34 µs -> 27 µs per `new`);
+- `var` reuses the box it just created instead of re-reading `locals`;
+- a **call frame** holds only its parameters - the creation-time environment is linked
+  (`frameParent`), not copied, which removes ~100 ns per captured entry per call.
+
+1.3.0 was the profiled rewrite that produced the previous large step: Measured with the
 bundled `bench/` harness on the eval target with `-D hscriptPos` (the engine's
 configuration); see [bench/README.md](bench/README.md) for the methodology,
 corpus and acceptance thresholds.
@@ -235,10 +335,14 @@ haxe -cp . -cp test -D hscriptPos -D CUSTOM_CLASSES ^
   -main TestMain --interp
 ```
 
+The default run exercises the compiled backend; add `-D hscript_no_compiled` to run the same
+suite against the interpreter alone (both configurations report **649 passed, 0 failed**).
+
 Covers: iris syntax, script classes, script-to-script inheritance, shared statics,
 error handlers, import callbacks, blocklist, scriptObject, redirects, `using`,
 macro-extended classes (extends engine classes), Bytes roundtrip, Printer,
-key-value for loops and the runtime `#if` preprocessor.
+key-value for loops, the runtime `#if` preprocessor, and a differential
+compiled-vs-interpreted suite (`test/TestCompiled.hx`).
 Test indices are also runnable standalone, e.g.
 `-main TestConformance`, `-main TestParserSyntax`, `-main TestRuntimeExt`,
 `-main TestMacrosLegacy`, `-main TestBytesCompat`.

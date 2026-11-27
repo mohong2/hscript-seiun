@@ -39,6 +39,11 @@ iris 工具放在 `hscript.iris.*`；上游 iris 的 `crowplexus` 前缀已去�
 
 ### 其他合并增强
 
+- **编译后端**（`hscript.Compiler`）：AST 降级为闭包执行，默认开启，可按 `Interp.compiled`
+  单实例切换，也提供纯解释器构建宏
+- **运行时护栏**：`Interp.maxCallDepth` 把递归爆栈变成可捕获的脚本错误；`Interp.maxIterations`
+  配合 `resetIterations()` 让跑飞的循环在它自己那一行报错，而不是卡死游戏
+- **调用帧链接**：调用不再复制捕获环境（完整视图由 `getLocal`/`copyLocals` 提供）
 - 键值对 for：`for (k => v in map)`
 - 脚本类静态变量**跨实例真正共享**（共享 `staticVariables` 引用）
 - 类字段赋值同时同步 locals 与变量表，`obj.field` 始终读到最新值
@@ -73,7 +78,124 @@ iris 工具放在 `hscript.iris.*`；上游 iris 的 `crowplexus` 前缀已去�
 **1.3.0 行为变更：** `case 1 | 2:` 以前会被解析成按位或表达式 `(1 | 2)`，
 因此永远匹配不上；现在它是或模式（与 Haxe 一致）。确实需要按位或时请写 `case (1 | 2):`。
 
+### 编译后端（`hscript.Compiler`）
+
+脚本默认交给编译器执行：AST 被降级成一组专用闭包，而不是每个节点都进一次那个约 450 行的
+`switch`。编译只重排控制流 —— 每个产生值的操作仍然走解释器同一套 helper
+（`resolve`、`writeIdent`、`get`、`set`、`fcall`、`call`、`cnew`、`increment`、
+`applyAssignOp`、`makeIterator`、`makeFunction`），所以作用域、脚本类、`super`、属性访问、
+导入重定向、报错文案（含位置与脚本调用栈）完全一致。编译器不覆盖的构造（`import`、`using`、
+class/enum 声明、map 字面量、对象/数组展开、需要模式匹配的 `switch`）整棵子树回退到解释器 ——
+只是慢一点，绝不会不一样。
+
+```haxe
+interp.compiled = true;   // 默认值；-D hscriptPos 时开启（引擎总是开启）
+interp.compiled = false;  // 树遍历解释器
+```
+
+- `-D hscript_no_compiled` 编译纯解释器版本，CI 两种配置各跑一遍全量用例。
+- 编译结果缓存在 AST 节点上（`Expr.cfn`），每个脚本只编译一次，并且跨 `Interp` 实例复用
+  （包括脚本类为每个实例新建的 interp）。
+- `test/TestCompiled.hx` 把每个用例在**同一棵 AST** 上跑两遍（编译 / 解释），比较返回值、
+  全局变量表和报错文本。
+- 若在热重载里原地改写了已经执行过的 AST，请调用 `hscript.Compiler.invalidate(root)`；
+  `hscript.Bytes` 与 `hscript.Printer` 不受影响（缓存字段不在 `ExprDef` 里）。
+
+**1.5.0 行为变更：** 局部变量不再"写穿"到同名全局变量。1.4.0 里给一个与全局同名的参数或
+块内 `var` 赋值，会顺带改掉那个全局：
+
+    var a = 1;
+    function f(a) { a = 99; }
+    f(5);
+    // 1.4.0: a == 99     1.5.0: a == 1（与 Haxe 一致）
+
+这是一个作用域 bug；47 段跨版本差分脚本里，它是唯一的行为差异。脚本类**字段**不受影响
+（字段在 depth 0 求值，仍然同步 `locals` 与 `variables`，`obj.field` 与 `hset` 依赖这一点）。
+
+### 调用帧与运行时护栏
+
+**调用帧。** 以前每次脚本调用都要执行 `locals = duplicate(capturedLocals)` —— 把闭包创建时
+捕获的环境做一次 `Map.copy()`。在 hxcpp 上一次拷贝约 **每个条目 100 ns**（实测两个条目 227 ns、
+三个条目 301 ns），而典型回调都会闭包引用脚本顶层的几个变量，于是一次调用在真正执行函数体之前
+就花掉几百纳秒 —— 对 `onUpdate` 这类小函数来说，比函数体本身还贵。
+
+现在：调用只分配一个**空的参数帧**，用 `frameParent` 指向创建时的环境快照；名字解析先查帧、
+再查快照，所以只有"没命中"才多付一次查找。写入仍然落在帧里，变量盒依然共享 —— 闭包对外层变量的
+修改照旧生效（这是特性，新测试套件专门盯着它）。`locals` 从此只表示"当前帧"，完整视图由三个
+公开接口提供：`Interp.getLocal(name)`、`hasLocal(name)`、`copyLocals()`。**如果宿主自己
+重写了 `resolve`，请改用 `getLocal`** —— SeiunEngine 的 `PlayStateInterp` 已同步修改。
+
+**运行时护栏。** 两类脚本 bug 以前是进程级的致命错误，现在都变成普通脚本错误（带位置与脚本
+调用栈，走 `errorHandler`）：
+
+```haxe
+var interp = new hscript.Interp();
+
+// 1. 递归爆栈：以前是 STATUS_STACK_OVERFLOW / SIGSEGV，游戏直接消失
+interp.maxCallDepth = 256;        // 默认：原生 256 / eval·js 64 / 纯解释器构建 32；0 = 不限制
+
+// 2. 死循环：mod 里一个 while (true) {} 就能让整个帧循环卡死
+interp.maxIterations = 2_000_000; // 0（默认）= 不设预算
+interp.resetIterations();         // 每次 execute 前装填一次，或按帧 resetIterations(n)
+interp.execute(ast);
+```
+
+- 两种后端的所有循环形式都会计数（`while`、`do..while`、`for (x in y)`、`for (k => v in m)`）；
+  预算 N 恰好允许 N 次迭代。循环只在进入时采样一次预算，因此未装填时每次迭代只多一个可预测分支。
+- 本次更新同时改变了 `Interp.locals` 的含义：它只表示当前调用帧。若你重写了 `resolve`，或从宿主
+  回调里读取局部变量，请改用 `interp.getLocal(name)` / `hasLocal(name)` / `copyLocals()`。
+- 两个护栏都可以被脚本内部 `try/catch` 捕获；预算耗尽后会保持"已解除"状态，捕获并不能让循环继续。
+- 实测栈深上限与默认值取法见 [docs/COMPAT.md](docs/COMPAT.md)。
+
 ## 性能
+
+这次更新分两步，分别打在不同的成本上，所以分开测。
+
+### 编译后端（eval 目标）
+
+1.5.0：四份语料执行总时间 **-30%**（解析不变），与一份 `git archive HEAD` 出来的 1.4.0
+纯净副本在同一台机器上交替测量（eval 目标、`-D hscriptPos`）：
+
+| 脚本 | 1.4.0 | 1.5.0 | 变化 |
+| --- | --- | --- | --- |
+| gameplay | 1.12 ms | 0.86 ms | **-23%** |
+| classheavy | 10.18 ms | 9.01 ms | **-12%** |
+| expression | 21.38 ms | 12.81 ms | **-40%** |
+| shapes | 2.10 ms | 1.73 ms | **-17%** |
+| **四份语料合计** | **34.78 ms** | **24.42 ms** | **-30%** |
+
+加上三个微基准（`loop` -50%、`call` -26%、`field` -42%）后七份合计 108.81 ms → 69.66 ms（**-36%**）。
+解析不变。作为参照：同一棵 1.5.0 源码加 `-D hscript_no_compiled`（纯解释器）在七份语料上是
+104.79 ms，只比 1.4.0 快 4% —— 也就是说这次提升基本全部来自编译后端。
+
+### 调用帧链接（cpp 目标）
+
+一次调用剩下的成本是 `locals = duplicate(capturedLocals)` —— 对闭包创建时捕获的环境做
+`Map.copy()`，hxcpp 上约每条 100 ns。现在改为链接而不是复制，帧里只放自己的参数。
+同一台机器上交替测量"只含编译后端"与"加上帧链接"的同一份代码，取四次交错运行的中位数
+（`bench/Measure.hx`，只测执行，**cpp** 目标 —— 引擎实际发布的目标）：
+
+| script | 仅编译后端 | + 帧链接 | 变化 |
+| --- | --- | --- | --- |
+| gameplay | 0.241 ms | 0.225 ms | **-6.8%** |
+| classheavy | 2.311 ms | 2.111 ms | **-8.7%** |
+| expression | 4.882 ms | 4.700 ms | **-3.7%** |
+| shapes | 1.087 ms | 0.693 ms | **-36.3%** |
+| `bench/micro/call.hx` | 14.200 ms | 12.375 ms | **-12.9%** |
+| `bench/micro/loop.hx` | 1.463 ms | 1.578 ms | +7.9%（噪声：另两次会话为 -1%） |
+| `bench/micro/field.hx` | 1.400 ms | 1.414 ms | +1.0%（噪声） |
+| **四份语料合计** | **8.52 ms** | **7.73 ms** | **-9.3%** |
+| **七份语料合计** | **25.58 ms** | **23.10 ms** | **-9.7%** |
+
+`shapes` 是极端例子：它是函数字面量最多的语料，也就是调用最多，正好是帧链接优化的对象。
+**eval** 目标上与"只有编译后端"时差异在 ±3% 以内（七份语料里三份持平或更快）：eval 上的动态 map 查找
+比它替掉的 `Map.copy()` 更贵，所以那里由 `Interp.LINK_CAPTURES` 保留拷贝策略，只剩下两个护栏的代价
+（每次迭代一个分支、每次调用两次字段读）。两种策略可用 `-D hscript_link_captures` /
+`-D hscript_copy_captures` 强制选择，测试在两种策略下都全绿。
+
+收益来源：节点派发（解释器每个节点都要进一次巨大的 `expr`，eval 上光 `expr(EConst(1))` 就
+180 ns）、匿名对象字段读写的快路径、局部变量写入跳过三次全局作用域查找、脚本类实例化
+（约 36 µs → 29 µs）、`var` 复用刚创建的变量盒、调用帧只放参数（捕获环境链接而非复制）。
 
 1.3.0 对解析器与解释器做了一轮基于 profiling 的重写。数据由仓库自带 `bench/` 测试台
 在 eval 目标、`-D hscriptPos`（引擎的实际配置）下测得；方法论、语料与验收阈值见

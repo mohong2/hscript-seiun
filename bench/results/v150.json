@@ -1,0 +1,18 @@
+{
+  "label": "v150",
+  "hscriptPos": true,
+  "target": "eval",
+  "totalChars": 23782,
+  "totalParseMs": 20.397903436029125,
+  "totalExecMs": 71.8297949782363,
+  "errors": [],
+  "scripts": [
+    {"name": "gameplay", "chars": 7626, "parseMs": 6.9177627563476563, "execMs": 0.9409457713634044},
+    {"name": "classheavy", "chars": 890, "parseMs": 0.51370812527960241, "execMs": 9.7486376762390137},
+    {"name": "expression", "chars": 523, "parseMs": 0.40681241294755366, "execMs": 12.989675998687744},
+    {"name": "shapes", "chars": 14241, "parseMs": 12.106728553771973, "execMs": 1.8054923495730839},
+    {"name": "bench/micro/loop.hx", "chars": 202, "parseMs": 0.18135011196136475, "execMs": 11.76760196685791},
+    {"name": "bench/micro/call.hx", "chars": 191, "parseMs": 0.16791814117021459, "execMs": 20.71535587310791},
+    {"name": "bench/micro/field.hx", "chars": 109, "parseMs": 0.1036233345507616, "execMs": 13.862085342407227}
+  ]
+}

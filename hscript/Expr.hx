@@ -42,6 +42,13 @@ class Expr {
 	public var origin: String;
 	public var line: Int;
 
+	/**
+	 * Memoised compiled form (hscript.Compiler). Null until the node is first
+	 * executed through the compiled backend; kept on the node so its lifetime
+	 * follows the AST instead of a global cache.
+	 */
+	@:noCompletion public var cfn: Interp->Dynamic = null;
+
 	public function toString(): String {
 		return Std.string({
 			e: e,

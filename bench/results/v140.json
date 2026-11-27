@@ -2,17 +2,17 @@
   "label": "v140",
   "hscriptPos": true,
   "target": "eval",
-  "totalChars": 23782,
-  "totalParseMs": 19.856996609755466,
-  "totalExecMs": 122.2769749720791,
+  "totalChars": 23800,
+  "totalParseMs": 18.327427034918152,
+  "totalExecMs": 109.70704248472855,
   "errors": [],
   "scripts": [
-    {"name": "gameplay", "chars": 7626, "parseMs": 5.6269736517043345, "execMs": 1.2638920643290534},
-    {"name": "classheavy", "chars": 890, "parseMs": 0.620027057460097, "execMs": 12.132716178894043},
-    {"name": "expression", "chars": 523, "parseMs": 0.4614886417183825, "execMs": 24.464964866638184},
-    {"name": "shapes", "chars": 14241, "parseMs": 12.708795070648193, "execMs": 2.3505229216355543},
-    {"name": "bench/micro/loop.hx", "chars": 202, "parseMs": 0.17663973187087872, "execMs": 28.862237930297852},
-    {"name": "bench/micro/call.hx", "chars": 191, "parseMs": 0.16285523683011174, "execMs": 28.362882137298584},
-    {"name": "bench/micro/field.hx", "chars": 109, "parseMs": 0.10021721952346735, "execMs": 24.83975887298584}
+    {"name": "gameplay", "chars": 7626, "parseMs": 5.1295215433294121, "execMs": 1.1355314361915161},
+    {"name": "classheavy", "chars": 890, "parseMs": 0.57177732486536, "execMs": 10.365927219390869},
+    {"name": "expression", "chars": 523, "parseMs": 0.42436631877770586, "execMs": 21.547603607177734},
+    {"name": "shapes", "chars": 14241, "parseMs": 11.767363548278809, "execMs": 2.0906145756061258},
+    {"name": "bench/micro/loop.hx", "chars": 209, "parseMs": 0.17402172088623047, "execMs": 24.279522895812988},
+    {"name": "bench/micro/call.hx", "chars": 196, "parseMs": 0.16253627540576249, "execMs": 27.936637401580811},
+    {"name": "bench/micro/field.hx", "chars": 115, "parseMs": 0.097840303374874982, "execMs": 22.351205348968506}
   ]
 }

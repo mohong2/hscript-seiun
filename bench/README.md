@@ -133,7 +133,118 @@ These come from `super.<name>(...)` call sites the macro generates for shadow cl
 superclass member is `@:deprecated`; the generated expression carries the macro file's own
 position. Post-fix, that section of the log must be empty.
 
-## 3. Test suites
+### Result (engine build)
+
+Full engine build with this release (`lime build windows -Dno-compilation` from the engine
+root, which type-checks the whole game and then compiles it with hxcpp):
+
+```
+errors: 0        ClassExtendMacro / WDeprecated warnings: 0
+compiled:  src/hscript/Compiler.cpp  src/hscript/Interp.cpp  src/hscript/CustomClassHandler.cpp
+product:   export/release/windows/bin/SeiunEngine.exe (60.3 MB, 55s incremental)
+```
+
+The engine's own `PlayStateInterp extends hscript.Interp` override is the one host that read
+`interp.locals` directly; it now uses `getLocal` (see `source/script/hscript/HScript.hx`).
+
+## 3. Companion harnesses (1.5.0)
+
+`Bench.hx` measures a tree against *itself* over time. The compiled backend needs two more
+instruments, both of which also work against an older checkout, which is how the 1.5.0 numbers
+were produced.
+
+### `bench/Measure.hx` — exec-only, version-agnostic
+
+Prints one `<name> <ms>` line per corpus. It only uses public, 1.4.0-era API
+(`new Interp().execute(ast)`), so the *same file* can be dropped into a pristine
+`git archive HEAD` checkout and the two trees measured alternately:
+
+```powershell
+# alternate the two trees, same machine, nothing else running
+Push-Location O:\old-checkout; haxe -cp . -cp bench -D hscriptPos -D CUSTOM_CLASSES `
+  --macro "hscript.macros.UsingHandler.init()" --macro "hscript.macros.ClassExtendMacro.init()" `
+  -main Measure --interp; Pop-Location
+haxe -cp . -cp bench -D hscriptPos -D CUSTOM_CLASSES `
+  --macro "hscript.macros.UsingHandler.init()" --macro "hscript.macros.ClassExtendMacro.init()" `
+  -main Measure --interp
+```
+
+`EXTRA=a.hx;b.hx` appends corpus files (e.g. `bench/micro/*.hx`) to the run.
+
+### `bench/Cmp.hx` — in-process A/B of the two backends
+
+Parses once and then alternates `interp.compiled = true/false` on a fresh `Interp` per
+execution, so machine drift affects both columns equally. Also prints whether the two backends
+returned the same result:
+
+```powershell
+haxe -cp . -cp bench -D hscriptPos -D CUSTOM_CLASSES `
+  --macro "hscript.macros.UsingHandler.init()" --macro "hscript.macros.ClassExtendMacro.init()" `
+  -main Cmp --interp
+```
+
+### `bench/Diff.hx` — cross-version behavioural differential
+
+Runs a list of snippets (default `O:\hscript-ab\snippets.txt`, one script per line) and prints
+`#index: <return value> | globals | error text` for each. Run it in two checkouts and diff the
+output: any line that changes is a semantic difference between the versions, which is how the
+single intentional 1.5.0 behaviour change (a shadowing local no longer writes through to a
+same-named global) was isolated from the other 46 snippets.
+
+## 4. Result — step 1: the compiled backend
+
+`bench/results/v140*.json` is the pristine 1.4.0 tree, `v150*.json` is 1.5.0 with the compiled
+backend, `v150_interp.json` is the same tree built with `-D hscript_no_compiled`. Corpus plus
+the three micro files, eval target, `-D hscriptPos`.
+
+| script | 1.4.0 | 1.5.0 (compiled) | change |
+| --- | --- | --- | --- |
+| gameplay | 1.122 ms | 0.862 ms | -23.2% |
+| classheavy | 10.181 ms | 9.013 ms | -11.5% |
+| expression | 21.376 ms | 12.813 ms | -40.1% |
+| shapes | 2.097 ms | 1.733 ms | -17.3% |
+| bench/micro/loop.hx | 24.231 ms | 12.039 ms | -50.3% |
+| bench/micro/call.hx | 27.431 ms | 20.295 ms | -26.0% |
+| bench/micro/field.hx | 22.375 ms | 12.909 ms | -42.3% |
+| **TOTAL (7)** | **108.81 ms** | **69.66 ms** | **-36.0%** |
+
+Each column is the median of two interleaved runs of the same harness (`v140.json` + `v140_b.json`
+vs `v150.json` + `v150_b.json`), alternating between the trees. Parse is unchanged: the same runs
+parsed at 18.22 ms (1.4.0) and 19.00 ms (1.5.0), while the interpreter-only build of the 1.5.0 tree
+parsed at 17.88 ms - i.e. parse is inside this host's spread and no parser code changed.
+
+`v150_interp.json` is the same tree built with `-D hscript_no_compiled`: 104.79 ms on the same
+seven corpora, 3.7% faster than 1.4.0. So the shared fast paths (anonymous-object field access,
+local-write scope tags, script-class instantiation) are worth a few percent on the interpreter,
+and the compiled backend carries the rest.
+
+Within one process (`Cmp.hx`, free of machine drift) the two backends differ by 1.7x on
+`expression`, 1.4x on `shapes`, 1.3x on `gameplay` and 1.1x on `classheavy`.
+
+## 4b. Result — step 2: linked call frames
+
+This release also removes the per-call `Map.copy()` of the captured environment. Because the trade-off is
+target-specific (a second map lookup versus a copy), it is measured on both:
+
+* **cpp** (what the engine ships; `Measure.hx`, medians of four interleaved runs, with and
+  without the linked frame):
+  `gameplay` -6.8%, `classheavy` -8.7%, `expression` -3.7%, `shapes` -36.3%, `micro/call`
+  -12.9%, `micro/loop`/`micro/field` inside noise -> **four-corpus TOTAL 8.52 -> 7.73 ms (-9.3%)**,
+  **seven-corpus TOTAL 25.58 -> 23.10 ms (-9.7%)**.
+* **eval** (the target this harness defaults to): within ~3% of 1.5.0, three of seven corpora at or
+  below zero, because a dynamic map lookup there costs more than the copy it replaces. The copy
+  strategy is therefore kept on eval/js (`Interp.LINK_CAPTURES`), and the guards also spend one branch
+  per loop iteration plus two field reads per call on its two resource guards.
+
+`-D hscript_link_captures` / `-D hscript_copy_captures` force either strategy; `TestMain`
+reports **649 passed, 0 failed** with the default strategy on eval (copy), with
+`-D hscript_link_captures`, and in a `-D hscript_no_compiled` build.
+
+Recursion ceilings used to pick `Interp.maxCallDepth`'s defaults were measured with a throwaway
+probe (recurse a one-parameter function until the process dies, 1 MB main-thread stack): ~870
+nested calls with the compiled backend on cpp, ~150 on eval, ~55 with the tree-walker on cpp.
+
+## 5. Test suites
 
 ```powershell
 haxe -cp . -cp test -D hscriptPos -D CUSTOM_CLASSES `

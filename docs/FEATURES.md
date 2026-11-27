@@ -4,6 +4,27 @@ Legend: `[x]` implemented and covered by the test-suite, `[ ]` not implemented.
 
 ## Performance
 
+- [x] **Compiled execution backend** (`hscript.Compiler`): every AST node is lowered to a
+      purpose-built closure, so a script no longer pays the tree-walker's 450-line dispatch
+      switch per node. Falls back to the interpreter for anything it does not lower, and the
+      compiled form is memoised on the AST node (`Expr.cfn`) so it survives every
+      `execute()` and every fresh `Interp`
+- [x] Differential test-suite (`test/TestCompiled.hx`): 65 cases executed through both backends,
+      comparing values, globals and error text (positions and script stack frames included)
+- [x] `-D hscript_no_compiled`: builds the interpreter-only configuration; the same 649
+      assertions pass in both modes
+- [x] Interp: anonymous-object fast path for field reads/writes (no class/redirect/property
+      dance for `{x: 1}`-shaped data)
+- [x] Interp: function-local boxes carry a scope tag (`LocalVar.scope`), so assignments to
+      parameters and block locals skip the three global-scope lookups
+- [x] Interp: `var` reuses the box it just stored instead of re-reading `locals`
+- [x] Script classes: instantiation copies scopes with native `Map.copy()`, skips base-class
+      members through a hash set, and caches `Type.getInstanceFields` per class
+- [x] Call frames no longer copy the captured environment: a call installs an empty parameter
+      frame and links the creation-time snapshot (`frameParent`), removing a `Map.copy()` of
+      ~100 ns per captured entry from every call in both backends
+- [x] `Interp.getLocal` / `hasLocal` / `copyLocals`: the full visible-name view, for hosts that
+      reimplement `resolve` or poke at `locals`
 - [x] Parser: string-literal fast path (no StringBuf/closure when a literal has no escape or `$`)
 - [x] Parser: interned single-character ident/operator tokens; array-backed pending-token stack under `-D hscriptPos`
 - [x] Parser: keyword pre-filter before the 29-case statement switch; operator/identifier slicing instead of per-char `String.fromCharCode`
@@ -12,6 +33,8 @@ Legend: `[x]` implemented and covered by the test-suite, `[ ]` not implemented.
 - [x] `-D PERFCOUNT` counters in `Parser` for allocation-level profiling
 - [x] `bench/` harness with a representative corpus, best-of-rounds timing and A/B comparison (see `bench/README.md`)
 - [ ] Bytecode cache: `hscript.Bytes` round-trips all supported syntax, but is not wired into any loader path
+- [ ] Compiler: lower the remaining fallback constructs (map literals, spreads, pattern switch)
+- [ ] Compiler: slot-resolved locals (a frame array instead of the name-keyed map)
 
 ## Language / Haxe syntax
 
@@ -55,6 +78,11 @@ Legend: `[x]` implemented and covered by the test-suite, `[ ]` not implemented.
 - [x] `hscript.Bytes` compiled-script cache (versioned format; round-trips the supported syntax)
 - [x] `hscript.Async` type-checks and transforms (was dead code before 1.3.0)
 - [x] Haxe 4.2.5 through 4.3.7, verified in CI
+- [x] `Interp.maxCallDepth`: runaway recursion raises a catchable script error instead of a
+      native stack overflow (per-target defaults chosen from measured ceilings, 0 = unlimited)
+- [x] `Interp.maxIterations` + `resetIterations()`: a per-frame loop-iteration budget, so
+      `while (true) {}` in a mod fails as a script error at the loop's line instead of freezing
+      the game; ticks `while` / `do..while` / `for` / key-value `for` in both backends
 
 ## Diagnostics
 

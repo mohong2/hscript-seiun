@@ -31,7 +31,70 @@ haxe -cp . -cp test -D hscriptPos -D CUSTOM_CLASSES --macro "hscript.macros.Usin
 Swap the `haxe` executable for the 4.2.5 one to run the other half of the matrix.
 Both suites exit non-zero when a check fails.
 
-Expected: `TestBytesCompat` reports `144 passed, 0 failed` on 4.2.5 and 4.3.7.
+Expected: `TestMain` reports `649 passed, 0 failed` and `TestBytesCompat`
+`158 passed, 0 failed` on 4.2.5 and 4.3.7 (and also with `-D hscript_no_compiled`).
+
+### Execution backends
+
+Two backends execute the same AST:
+
+| backend | entry point | when |
+| --- | --- | --- |
+| compiled (default) | `hscript.Compiler` | `Interp.compiled == true` |
+| interpreter | `Interp.expr` | `Interp.compiled == false`, or nodes the compiler does not lower |
+
+`Interp.compiled` defaults to `true` when the library is built with `-D hscriptPos` (the
+engine always sets it) and can be switched per instance at any time. Compiling with
+`-D hscript_no_compiled` removes `hscript.Compiler` from the build and makes the
+interpreter the only backend; CI runs the full suite in that configuration as well.
+
+`test/TestCompiled.hx` runs every case through both backends on the same AST and compares
+the returned value, the global table and the error text, so a divergence fails the build.
+
+Compiled forms are memoised on the AST node itself (`Expr.cfn`), which is a **runtime cache
+field, not part of the AST contract**: `ExprDef` did not change, and the field is not
+serialised by `hscript.Bytes` or printed by `hscript.Printer`. A host that rewrites an AST
+in place after executing it must call `hscript.Compiler.invalidate(root)` (or leave the AST
+alone and parse a fresh one) so the cache cannot serve a stale tree. `hscript.Async`
+transforms trees before execution and needs no invalidation.
+
+### Call frames
+
+A script function must never see its *caller's* locals, only the bindings that existed where it was
+created. Before this release that was implemented by copying the captured environment into a fresh map
+on every call (`Map.copy()`, ~100 ns per entry on cpp). A call can now link it instead: it installs an
+empty frame for its own parameters and `frameParent` points at the creation-time snapshot.
+
+Both strategies produce **exactly the same visible names and the same shared boxes**; which one runs
+is a per-target performance decision (`Interp.LINK_CAPTURES`): linking on cpp/cs/java/neko/hl,
+copying on eval/js, overridable with `-D hscript_link_captures` / `-D hscript_copy_captures`. The
+test-suite is run against both.
+
+Consequence for hosts, and the only thing that changed in the public surface: `Interp.locals` now
+holds **the current frame only**. Use `interp.getLocal(name)` (frame, then captured environment),
+`hasLocal(name)` or `copyLocals()` (the flattened map) instead of reading `locals` directly when
+you reimplement `resolve` - SeiunEngine's `PlayStateInterp` does exactly that.
+
+### Recursion ceilings
+
+`Interp.maxCallDepth` exists because a native stack overflow cannot be caught and prints
+nothing. The ceilings below were measured by recursing a one-parameter script function until the
+process died, on a 1 MB main-thread stack (the default for a Windows game process), with
+`-D hscriptPos`:
+
+| build | target | nested script calls before the stack is gone |
+| --- | --- | --- |
+| compiled backend | cpp | ~870 |
+| compiled backend | eval | ~150 |
+| tree-walking interpreter (`-D hscript_no_compiled`) | cpp | ~55 |
+
+The defaults are a third of those figures, so a buggy script fails as a script error well
+before the stack does: **256** on native targets (`cpp`/`cs`/`java`/`neko`/`hl`), **64** on
+eval/js, **32** in an interpreter-only build. Per-frame native stack cost is what differs
+between the backends: the compiled backend uses ~1.2 KB per call, the tree-walker ~19 KB (its
+`expr` frame carries every case-local), which is also why 1.5.0 raised the usable recursion
+depth by roughly 16x for free. Set `maxCallDepth = 0` to disable the guard, or raise it when
+the host thread has a larger stack.
 
 ## Script cache format (`hscript.Bytes`)
 

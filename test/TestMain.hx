@@ -106,6 +106,8 @@ class TestMain {
 		TestRuntimeExt.run(h);
 		TestMacrosLegacy.run(h);
 		TestBytesCompat.run(h);
+		TestCompiled.run(h);
+		TestRuntime.run(h);
 		passed += h.passed;
 		failed += h.failed;
 		trace('== SUITES: ' + h.summary() + ' ==');

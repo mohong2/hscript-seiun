@@ -71,7 +71,8 @@ class DynamicClass {
 
 		var ip:Dynamic = Reflect.field(o, "__interp");
 		if (ip != null) {
-			var l:Dynamic = ip.locals != null ? ip.locals.get(f) : null;
+			var ipi:Interp = cast ip;
+			var l:Dynamic = ipi == null ? null : ipi.getLocal(f);
 			if (ip.variables != null && ip.variables.exists(f)) {
 				if (l != null) l.r = v;
 				ip.variables.set(f, v);

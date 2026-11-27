@@ -3,9 +3,9 @@
   "url": "https://github.com/mohong2/hscript-seiun",
   "license": "MIT",
   "description": "Super-combined HaxeScript fork for SeiunEngine: hscript-iris base + hscript-improved classes/config + hscript-plus script-class inheritance (all MIT).",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "classPath": "",
-  "releasenote": "Diagnostics and language surface: regex literals, object/array spread, structural switch patterns, enum abstract, class type parameters; script call-chain stack traces, typo suggestions and expected-token parser errors; faster operator dispatch, loop bodies without a per-iteration try/catch, single-lookup resolve.",
+  "releasenote": "Compiled execution backend (hscript.Compiler): the AST is lowered to native closures instead of a tree-walking switch, -30% to -45% execution time with identical semantics and error output; call frames link the captured environment instead of copying it each call (-9% more on cpp), and two runtime guards turn the two ways a broken mod used to kill the process into ordinary script errors: maxCallDepth (runaway recursion vs a native stack overflow) and a per-frame loop-iteration budget (while(true) vs a frozen game). 649 assertions, every backend/strategy configuration.",
   "contributors": ["mohong2"],
   "dependencies": {}
 }
