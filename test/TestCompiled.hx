@@ -56,6 +56,20 @@ class TestCompiled {
 		return out;
 	}
 
+	/** Finds the field list of the first script class in an expression tree. */
+	static function findClassFields(e:Expr):Array<Expr> {
+		if (e == null)
+			return null;
+		switch (e.e) {
+			case EClass(_, fields, _, _): return fields;
+			case EBlock(l):
+				if (l != null) for (x in l) { var f = findClassFields(x); if (f != null) return f; }
+			case EParent(x), EMeta(_, _, x), ECheckType(x, _): return findClassFields(x);
+			default:
+		}
+		return null;
+	}
+
 	/** True when both backends agree on value, globals and errors. */
 	static function same(code:String):Bool {
 		var ast = parse(code);
@@ -166,6 +180,21 @@ class TestCompiled {
 		h.check(compiledBefore, "compiled: form is memoised on the AST node");
 		h.check(dropped, "compiled: invalidate() clears the memo");
 		h.check(afterInvalidate == first, "compiled: recompiled result matches");
+
+		// 3b. invalidate() must also reach into class bodies: EClass is an interpreted
+		//     node, but its field expressions are evaluated through exprReturn() and
+		//     therefore carry compiled forms of their own.
+		var classAst = parse("class C { public function f() return 1; } var r = new C().f();");
+		var classBefore = observe(classAst, true);
+		var classFields = findClassFields(classAst);
+		var fieldCompiled = false;
+		if (classFields != null) for (f in classFields) if (f.cfn != null) fieldCompiled = true;
+		h.check(fieldCompiled, "compiled: class field bodies are memoised");
+		Compiler.invalidate(classAst);
+		var fieldStillCompiled = false;
+		if (classFields != null) for (f in classFields) if (f.cfn != null) fieldStillCompiled = true;
+		h.check(!fieldStillCompiled, "compiled: invalidate() recurses into EClass fields");
+		h.check(observe(classAst, true) == classBefore, "compiled: recompiled class result matches");
 
 		// 4. functions are compiled once and reused across interpreters
 		var fnAst = parse("function f(x) return x + 1; var r = f(41);");

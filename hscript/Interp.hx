@@ -42,10 +42,14 @@ class LocalVar {
 	public var r: Dynamic;
 	public var const: Bool;
 	/**
-	 * 0 = the box may also live in a global scope (variables / publicVariables /
-	 * staticVariables), so writes have to keep that copy in sync; 1 = a purely
-	 * function-local box (parameter, block var, loop or catch variable) that no
-	 * global map ever holds, so writeIdent can skip the sync lookups.
+	 * Where the box is also published, so a write has to keep that copy in sync:
+	 *   0 = unknown (copied class-instance boxes, host-built boxes): probe the
+	 *       three global maps in writeIdent (the legacy behaviour);
+	 *   1 = not published (parameter, block var, loop or catch variable);
+	 *   2 = variables;  3 = publicVariables;  4 = staticVariables.
+	 * A depth-0 var sets 2/3 when no other global map already owns the name, so
+	 * the common top-level write becomes one map.set instead of three exists()
+	 * lookups plus a set.
 	 */
 	public var scope: Int = 0;
 }
@@ -325,7 +329,14 @@ class Interp {
 	var wildcardImports:Array<String> = [];
 	var isBypassAccessor:Bool = false;
 
-	public function new() {
+	/**
+	 * @param bare internal: skip resetVariables(). Used by script-class
+	 * instantiation, which replaces every global map right afterwards; the
+	 * five Maps and the trace closure would otherwise be allocated and thrown
+	 * away for each new instance. A bare interpreter must get its maps from
+	 * the caller before it is executed.
+	 */
+	public function new(?bare:Bool = false) {
 		depth = 0;
 		inTry = false;
 		returnValue = null;
@@ -335,7 +346,8 @@ class Interp {
 		locals = new Hash();
 		#end
 		declared = new Array();
-		resetVariables();
+		if (!bare)
+			resetVariables();
 	}
 
 	private function resetVariables() {
@@ -519,10 +531,17 @@ class Interp {
 		} else {
 			if (l.const != true) {
 				l.r = v;
-				// A parameter or block-local is never published in a global map,
-				// so the three existence checks below are pure overhead for it.
-				if (l.scope == 1)
-					return;
+				// scope records where this box is published (see LocalVar). 1 means
+				// nowhere: a parameter or block-local, so the global sync below is
+				// pure overhead for it. 2/3/4 name the owning map directly - the
+				// common depth-0 case - so the write is one map.set and no exists().
+				switch (l.scope) {
+					case 1: return;
+					case 2: variables.set(id, v); return;
+					case 3: publicVariables.set(id, v); return;
+					case 4: staticVariables.set(id, v); return;
+					default:
+				}
 				// keep depth-0 map entries in sync so object field reads
 				// (obj.field) see the latest value
 				if (variables.exists(id)) variables.set(id, v);
@@ -804,7 +823,7 @@ class Interp {
 				return true;
 			case EIdent(id):
 				declared.push({n: id, old: getLocal(id)});
-				locals.set(id, {r: value, const: false});
+				locals.set(id, {r: value, const: false, scope: 1});
 				return true;
 			case EArrayDecl(items):
 				if (!Std.isOfType(value, Array))
@@ -855,7 +874,7 @@ class Interp {
 				return true;
 			case EIdent(id):
 				declared.push({n: id, old: getLocal(id)});
-				locals.set(id, {r: value, const: false});
+				locals.set(id, {r: value, const: false, scope: 1});
 				return true;
 			case ECall(callee, args):
 				return matchEnumPattern(callee, args, value);
@@ -1102,7 +1121,13 @@ class Interp {
 					return null;
 				}
 				declared.push({n: n, old: getLocal(n)});
-				var box:LocalVar = {r: (v == null) ? null : expr(v), const: isConst, scope: depth == 0 ? 0 : 1};
+				var sc = 1;
+				if (depth == 0) {
+					// A public declaration whose name is already owned by the lower-priority
+					// variables map keeps the old probe order (writes went to variables).
+					sc = isPublic ? (variables.exists(n) ? 0 : 3) : 2;
+				}
+				var box:LocalVar = {r: (v == null) ? null : expr(v), const: isConst, scope: sc};
 				locals.set(n, box);
 				if (depth == 0) {
 					(isPublic ? publicVariables : variables).set(n, box.r);
@@ -1382,7 +1407,7 @@ class Interp {
 							case EIdent(id):
 								// `case x:` binds x to the switched value
 								declared.push({n: id, old: getLocal(id)});
-								locals.set(id, {r: val, const: false});
+								locals.set(id, {r: val, const: false, scope: 1});
 								valueMatched = true;
 							case ECall(callee, cargs) if (isEnumLike(val)):
 								// `case E.B(v):` (and or-patterns of them): structural match
@@ -1446,7 +1471,7 @@ class Interp {
 				// without instantiating the class (Haxe semantics)
 				{
 					var handler = customClasses.get(name);
-					var sInterp = new Interp();
+					var sInterp = new Interp(true);
 					sInterp.errorHandler = errorHandler;
 					sInterp.importFailedCallback = importFailedCallback;
 					sInterp.allowStaticVariables = allowStaticVariables;
@@ -1674,7 +1699,7 @@ class Interp {
 			} else {
 				// function-in-function is a local function
 				declared.push({n: name, old: getLocal(name)});
-				var ref: LocalVar = {r: f, const: false};
+				var ref: LocalVar = {r: f, const: false, scope: 1};
 				locals.set(name, ref);
 				capturedLocals.set(name, ref); // allow self-recursion
 			}

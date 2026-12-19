@@ -30,7 +30,7 @@ jobs:
           -main TestMain --interp
     - name: Run interpreter-only test-suite
       # The compiled backend is the default; this build proves the tree-walking
-      # interpreter still passes the same 649 assertions on its own.
+      # interpreter still passes the same 656 assertions on its own.
       run: |
         haxe -cp . -cp test -D hscriptPos -D hscript_no_compiled -D CUSTOM_CLASSES \
           --macro 'hscript.macros.UsingHandler.init()' \

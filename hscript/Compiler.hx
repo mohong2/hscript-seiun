@@ -111,6 +111,11 @@ class Compiler {
 				if (cases != null) for (cs in cases) { if (cs.values != null) for (v in cs.values) invalidate(v); invalidate(cs.expr); invalidate(cs.ifExpr); }
 				invalidate(def);
 			case EFunction(_, body, _, _, _, _, _): invalidate(body);
+			case EClass(_, fields, _, _):
+				// Class bodies are evaluated through exprReturn(), which uses the
+				// compiled forms of their field expressions - so they are part of
+				// the memoised tree even though EClass itself is an interpreted node.
+				if (fields != null) for (f in fields) invalidate(f);
 			case EReturn(x): invalidate(x);
 			default:
 		}
@@ -943,7 +948,13 @@ class Compiler {
 				return null;
 			}
 			i.declared.push({n: name, old: i.getLocal(name)});
-			var box: LocalVar = {r: (fv == null) ? null : fv(i), const: isConst, scope: i.depth == 0 ? 0 : 1};
+			var sc = 1;
+			if (i.depth == 0) {
+				// Same owner tag as Interp.expr's EVar: a public name already owned by
+				// variables keeps the legacy probe path (see LocalVar.scope).
+				sc = isPublic ? (i.variables.exists(name) ? 0 : 3) : 2;
+			}
+			var box: LocalVar = {r: (fv == null) ? null : fv(i), const: isConst, scope: sc};
 			i.locals.set(name, box);
 			if (i.depth == 0) {
 				(isPublic ? i.publicVariables : i.variables).set(name, box.r);

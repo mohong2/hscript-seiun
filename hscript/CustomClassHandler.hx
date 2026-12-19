@@ -64,7 +64,9 @@ class CustomClassHandler implements IHScriptCustomConstructor implements IHScrip
 	}
 
 	function buildInstance(args:Array<Dynamic>, skipConstructor:Bool):Dynamic {
-		var interp = new Interp();
+		// bare: the global maps are assigned below, so the five Maps and the
+		// trace closure resetVariables() would allocate are thrown away again.
+		var interp = new Interp(true);
 		interp.errorHandler = ogInterp.errorHandler;
 		interp.importFailedCallback = ogInterp.importFailedCallback;
 		interp.allowStaticVariables = ogInterp.allowStaticVariables;
@@ -119,15 +121,7 @@ class CustomClassHandler implements IHScriptCustomConstructor implements IHScrip
 		//  * locals need a per-instance box each, so copyVisibleLocals() writes them
 		//    straight into the instance map - no intermediate map, one pass over the
 		//    visible bindings (current frame plus captured environment).
-		var skip:Map<String, Bool> = null;
-		if (baseClass != null) {
-			var skipNames = Type.getInstanceFields(baseClass);
-			if (skipNames != null && skipNames.length > 0) {
-				skip = new Map();
-				for (f in skipNames)
-					skip.set(f, true);
-			}
-		}
+		var skip:Map<String, Bool> = baseClass == null ? null : skipFieldsOf(baseClass);
 
 		ogInterp.copyVisibleLocals(interp.locals, skip);
 		interp.variables = ogInterp.variables.copy();
@@ -178,6 +172,26 @@ class CustomClassHandler implements IHScriptCustomConstructor implements IHScrip
 		}
 
 		return _class;
+	}
+
+	/**
+	 * Member names a script instance must not copy from its declaring scope:
+	 * the Haxe base class already provides them.  The list is a property of the
+	 * base class, so it is built once per class instead of on every `new`.
+	 */
+	static var __skipCache:haxe.ds.ObjectMap<Dynamic, Map<String, Bool>> = new haxe.ds.ObjectMap();
+
+	static function skipFieldsOf(baseClass:Class<Dynamic>):Map<String, Bool> {
+		var cached = __skipCache.get(baseClass);
+		if (cached != null)
+			return cached;
+		var names = Type.getInstanceFields(baseClass);
+		var m = new Map<String, Bool>();
+		if (names != null)
+			for (f in names)
+				m.set(f, true);
+		__skipCache.set(baseClass, m);
+		return m;
 	}
 
 	public function toString():String {

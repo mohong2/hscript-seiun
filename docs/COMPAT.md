@@ -31,7 +31,7 @@ haxe -cp . -cp test -D hscriptPos -D CUSTOM_CLASSES --macro "hscript.macros.Usin
 Swap the `haxe` executable for the 4.2.5 one to run the other half of the matrix.
 Both suites exit non-zero when a check fails.
 
-Expected: `TestMain` reports `649 passed, 0 failed` and `TestBytesCompat`
+Expected: `TestMain` reports `656 passed, 0 failed` and `TestBytesCompat`
 `158 passed, 0 failed` on 4.2.5 and 4.3.7 (and also with `-D hscript_no_compiled`).
 
 ### Execution backends

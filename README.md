@@ -336,7 +336,7 @@ haxe -cp . -cp test -D hscriptPos -D CUSTOM_CLASSES ^
 ```
 
 The default run exercises the compiled backend; add `-D hscript_no_compiled` to run the same
-suite against the interpreter alone (both configurations report **649 passed, 0 failed**).
+suite against the interpreter alone (both configurations report **656 passed, 0 failed**).
 
 Covers: iris syntax, script classes, script-to-script inheritance, shared statics,
 error handlers, import callbacks, blocklist, scriptObject, redirects, `using`,
@@ -372,9 +372,10 @@ classes instead.
 - `using StringTools;` (and `using` of a script class) works on the eval target as of
   1.3.0 - verified by probe. The upstream note about static-method reflection only
   applies to the neko target.
-- Not implemented (tracked in [docs/FEATURES.md](docs/FEATURES.md)): object spread
-  (`{...a, b: 1}`), switch array/object patterns (`case [a, b]:`, `case {x: v}:`),
-  `enum abstract`, and comma-separated `implements I, J`.
+- Still missing (tracked in [docs/FEATURES.md](docs/FEATURES.md)): `interface`
+  declarations / `implements` clauses, multiple typed `catch` clauses, and `abstract`
+  declarations. Object spread, structural switch patterns and `enum abstract` were
+  added in 1.3.0 and are no longer limitations.
 - `hscript.Checker` static analysis is not wired into the runtime and has no test
   coverage.
 - `hscript.Bytes` round-trips every supported construct and its format is now

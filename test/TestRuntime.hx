@@ -127,6 +127,14 @@ class TestRuntime {
 		// try/catch leaves no stale binding behind
 		bothWays(h, "var e = 3; function f() { try { throw 1; } catch (e) { } return e; } var r = f();", 3,
 			"frame: catch variable does not outlive its block");
+
+		// pattern bindings and named local functions are local-only as well: a write
+		// to one must not write through to a same-named global (1.5.0 tagged
+		// parameters / block vars / loop vars; these boxes still defaulted to 0).
+		bothWays(h, "var v = 1; switch (5) { case v: v = 2; } var r = v;", 1,
+			"frame: switch binding does not write through to a same-named global");
+		bothWays(h, "var f = 1; function g() { function f() return 3; f = null; } g(); var r = f;", 1,
+			"frame: named local function does not write through to a same-named global");
 	}
 
 	// ---- 2. the depth guard ----

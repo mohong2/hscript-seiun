@@ -237,7 +237,7 @@ target-specific (a second map lookup versus a copy), it is measured on both:
   per loop iteration plus two field reads per call on its two resource guards.
 
 `-D hscript_link_captures` / `-D hscript_copy_captures` force either strategy; `TestMain`
-reports **649 passed, 0 failed** with the default strategy on eval (copy), with
+reports **656 passed, 0 failed** with the default strategy on eval (copy), with
 `-D hscript_link_captures`, and in a `-D hscript_no_compiled` build.
 
 Recursion ceilings used to pick `Interp.maxCallDepth`'s defaults were measured with a throwaway

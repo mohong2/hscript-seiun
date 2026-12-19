@@ -11,7 +11,7 @@ Legend: `[x]` implemented and covered by the test-suite, `[ ]` not implemented.
       `execute()` and every fresh `Interp`
 - [x] Differential test-suite (`test/TestCompiled.hx`): 65 cases executed through both backends,
       comparing values, globals and error text (positions and script stack frames included)
-- [x] `-D hscript_no_compiled`: builds the interpreter-only configuration; the same 649
+- [x] `-D hscript_no_compiled`: builds the interpreter-only configuration; the same 656
       assertions pass in both modes
 - [x] Interp: anonymous-object fast path for field reads/writes (no class/redirect/property
       dance for `{x: 1}`-shaped data)
@@ -100,8 +100,8 @@ Legend: `[x]` implemented and covered by the test-suite, `[ ]` not implemented.
 
 ## TODO
 
-- [ ] Object spread `{...a, b: 1}` (not Haxe syntax - a deliberate superset extension)
-- [ ] Array literal spread `[...a, 2]` (not Haxe syntax)
+- [x] Object spread `{...a, b: 1}` (not Haxe syntax - a deliberate superset extension)
+- [x] Array literal spread `[...a, 2]` (not Haxe syntax)
 - [ ] Multiple typed `catch` clauses (Haxe parity gap; a single typed or untyped catch works)
 - [x] Class type parameters `class Box<T>` (erased)
 - [ ] `interface` declarations and `implements` clauses (Haxe parity gap)

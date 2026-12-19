@@ -1,3 +1,23 @@
+# Unreleased — small follow-ups to 1.5.0
+
+- **Depth-0 writes are one map.set.** `LocalVar.scope` now records the map a box is published
+  in (2 = variables, 3 = publicVariables, 4 = staticVariables), so `writeIdent` skips the
+  three exists() probes for a top-level assignment. A public name that is already owned by
+  `variables` keeps the old probe order.
+- **The remaining local-only boxes are tagged.** Pattern bindings (switch `case v:`) and
+  named local function refs defaulted to scope 0, so assigning to a shadowing binding wrote
+  through to a same-named global - the same bug 1.5.0 fixed for parameters. They are scope 1
+  now.
+- **Script-class instantiation** caches the base-class `Type.getInstanceFields` skip set per
+  class and builds the per-instance Interp without `resetVariables()` (`new Interp(true)`), so
+  the five global Maps and the trace closure it immediately overwrites are not allocated.
+- **`Compiler.invalidate()` recurses into `EClass` field bodies** - they are compiled through
+  `exprReturn()` even though `EClass` itself is interpreted.
+- Docs: README's stale "not implemented" list (object spread, structural patterns, enum
+  abstract) and two FEATURES TODO checkboxes were corrected.
+- 656 assertions in the default / no-compiled / linked-frame builds (3 new invalidate checks,
+  2 scope write-through regressions).
+
 # 1.5.0 — the compiled backend, linked call frames, and guards that turn crashes into errors
 
 Three steps in one release: a second execution backend that removes the tree walk, a call frame that
